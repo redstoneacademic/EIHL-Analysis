@@ -142,7 +142,7 @@ if not team_names:
     st.warning("No team totals have been published for this competition.")
     st.stop()
 with st.sidebar:
-    focus = st.selectbox("Your team", team_names, index=None, placeholder="Select your team")
+    focus = st.selectbox("Your team", sorted(team_names, key=str.casefold), index=None, placeholder="Select your team")
     opponents = [t for t in team_names if t != focus]
     if not opponents:
         st.info("At least two teams are needed for a match comparison.")
