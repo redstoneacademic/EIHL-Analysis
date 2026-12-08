@@ -137,12 +137,12 @@ with st.sidebar:
 bundle = dict(bundle)
 bundle["goalies"] = hockey.add_gsaa(bundle["goalies"], complete=not bundle["errors"])
 teams, skaters, goalies = (bundle[k] for k in ("teams", "skaters", "goalies"))
-team_names = teams.Team.tolist()
+team_names = sorted(teams.Team.tolist(), key=str.casefold)
 if not team_names:
     st.warning("No team totals have been published for this competition.")
     st.stop()
 with st.sidebar:
-    focus = st.selectbox("Your team", sorted(team_names, key=str.casefold), index=None, placeholder="Select your team")
+    focus = st.selectbox("Your team", team_names, index=None, placeholder="Select your team")
     opponents = [t for t in team_names if t != focus]
     if not opponents:
         st.info("At least two teams are needed for a match comparison.")
