@@ -29,14 +29,17 @@ def fmt(value, digits=1, suffix=""):
     return "—" if pd.isna(value) else f"{value:,.{digits}f}{suffix}"
 
 
+STAT_DECIMALS = {"S%": 1, "FO%": 1, "SV%": 1, "MIN": 0}
+
+
 def show_table(frame, columns=None):
     if frame.empty:
         st.info("No matching published statistics.")
         return
     cols = [c for c in (columns or list(frame)) if c in frame]
     st.dataframe(frame[cols], hide_index=True, use_container_width=True,
-                 column_config={c: st.column_config.NumberColumn(format="%.2f")
-                                for c in cols if pd.api.types.is_float_dtype(frame[c])})
+                 column_config={c: st.column_config.NumberColumn(format=f"%.{STAT_DECIMALS.get(c, 2)}f")
+                                for c in cols if c in STAT_DECIMALS or pd.api.types.is_float_dtype(frame[c])})
 
 
 def pin(text, key):
@@ -242,7 +245,7 @@ elif view == "Player lookup":
             for i in range(0, len(metrics), 4):
                 for col, stat in zip(st.columns(4), metrics[i:i+4]):
                     value = row.get(stat, float("nan"))
-                    display = f"{value:+.2f}" if stat in ("GSAA", "GSAA/60") and pd.notna(value) else fmt(value, 0 if stat in ("GP", "G", "A", "PTS", "W", "SO") else 2)
+                    display = f"{value:+.2f}" if stat in ("GSAA", "GSAA/60") and pd.notna(value) else fmt(value, STAT_DECIMALS.get(stat, 0 if stat in ("GP", "G", "A", "PTS", "W", "SO") else 2))
                     col.metric(stat, display)
             if position == "Goalies":
                 st.caption("GSAA compares goals conceded with a competition-average goalie facing the same number of shots. Positive means goals saved above average; GSAA/60 adjusts for minutes played. The baseline uses all loaded goalies in the selected competition and stage, before any player filters. Unavailable if source coverage is incomplete.")
@@ -256,7 +259,7 @@ elif view == "Player lookup":
             min_gp = st.number_input("Minimum GP for comparison rank", min_value=1, value=1, step=1)
             eligible = population[population.GP >= min_gp]
             if complete and row.GP >= min_gp and stat in eligible:
-                text = f"{row.Player} ({row.Team}): {fmt(row.get(stat), 2)} {stat}; rank {hockey.rank(eligible, stat, row.get(stat))} among players with at least {min_gp} GP."
+                text = f"{row.Player} ({row.Team}): {fmt(row.get(stat), STAT_DECIMALS.get(stat, 2))} {stat}; rank {hockey.rank(eligible, stat, row.get(stat))} among players with at least {min_gp} GP."
                 st.write(text)
                 pin(text, "pin_player")
             st.caption("Per-60 uses published TOI/game × GP, so it is approximate. Faceoff share is the player's share of recorded team faceoffs. Rate ranks depend on the GP filter; small samples need care.")
