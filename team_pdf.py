@@ -15,7 +15,7 @@ from reportlab.pdfgen import canvas
 from reportlab.platypus import Paragraph, Table, TableStyle
 
 SKATER_COLUMNS = [("Jersey", "#"), ("Player", "Player"), ("GP", "GP"), ("G", "G"), ("A", "A"), ("PTS", "Pts"), ("+/-", "+/-"), ("PPG", "PPG"), ("SHG", "SHG"), ("S%", "S%"), ("FO%", "FO%"), ("TOI/Game", "TOI/G")]
-GOALIE_COLUMNS = [("Jersey", "#"), ("Player", "Player Name"), ("W", "W"), ("L", "L"), ("SO", "SO"), ("MIN", "MIN"), ("SA", "SA"), ("GA", "GA"), ("GAA", "GAA"), ("SV%", "SV%"), ("GSAA", "GSAA"), ("GSAA/60", "GSAA/60")]
+GOALIE_COLUMNS = [("Jersey", "#"), ("Player", "Player Name"), ("GP", "P"), ("W", "W"), ("L", "L"), ("SO", "SO"), ("MIN", "MIN"), ("SA", "SA"), ("GA", "GA"), ("GAA", "GAA"), ("SV%", "SV%"), ("GSAA", "GSAA"), ("GSAA/60", "GSAA/60")]
 
 
 def display(value, column):
@@ -49,7 +49,7 @@ def team_rows(frame, team):
 
 def make_table(frame, columns, width, font_size):
     # A wide name column; every requested statistic retains its own column.
-    weights = [27, 176] + [43] * 10
+    weights = [27, 176] + [43] * (len(columns) - 2)
     widths = [width * w / sum(weights) for w in weights]
     styles = {"body": ParagraphStyle("body", fontName="Desk", fontSize=font_size, leading=font_size + 1.5, alignment=TA_CENTER),
               "name": ParagraphStyle("name", fontName="Desk", fontSize=font_size, leading=font_size + 1.5, alignment=TA_LEFT),
