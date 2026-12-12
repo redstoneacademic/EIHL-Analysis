@@ -27,12 +27,12 @@ def display(value, column):
         value = float(value)
     except (ValueError, TypeError):
         return str(value)
-    if column in ("S%", "FO%", "GAA", "SV%"):
+    if column in ("S%", "FO%", "SV%"):
+        return f"{value:.1f}"
+    if column == "GAA":
         return f"{value:.2f}"
     if column in ("GSAA", "GSAA/60"):
         return f"{value:+.2f}"
-    if column == "MIN":
-        return f"{value:.1f}"
     if column == "+/-":
         return f"{value:+.0f}" if value else "0"
     return f"{value:.0f}"
@@ -121,7 +121,7 @@ def build_team_pdf(bundle, team, match_label=""):
     pdf.setFont("Desk", 6.5)
     pdf.setFillColor(colors.HexColor("#526172"))
     pdf.drawString(margin, 28, "Source: eliteleague.co.uk | Fetched: " + str(bundle.get("fetched_at", "Unknown")))
-    pdf.drawString(margin, 17, "Percentages are on a 0-100 scale. MIN is minutes (decimal). GSAA uses the selected competition average. '-' = unavailable.")
+    pdf.drawString(margin, 17, "Percentages are on a 0-100 scale. MIN is rounded to whole minutes. GSAA uses the selected competition average. '-' = unavailable.")
     if bundle.get("errors"):
         pdf.setFillColor(colors.HexColor("#9E3F15"))
         pdf.drawRightString(page_width - margin, 28, "INCOMPLETE SOURCE DATA")
