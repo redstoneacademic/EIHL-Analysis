@@ -42,6 +42,165 @@ def show_table(frame, columns=None):
                                 for c in cols if c in STAT_DECIMALS or pd.api.types.is_float_dtype(frame[c])})
 
 
+# Match Preview: scope is deliberately limited to the verified 2026/27 league mapping.
+TRACKING_ROOT = "https://s3.eu-west-1.amazonaws.com/eihl.hokejovyzapis.cz"
+
+
+def tracking_json(path):
+    from urllib.request import urlopen
+    with urlopen(f"{TRACKING_ROOT}/{path}", timeout=8) as response:
+        return json.load(response)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def preview_schedule():
+    rows = tracking_json("league-matches/2026/3.json")["matches"]
+    if not rows or any(str(m["league_id"]) != "3" or str(m["season"]) != "2026" for m in rows):
+        raise ValueError("Tracking schedule did not match the selected competition.")
+    return sorted({m["id"]: m for m in rows if m["status"] == "AFTER_MATCH"}.values(),
+                  key=lambda m: (m["start_date"], m["id"]), reverse=True)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def preview_tracking(match_id, home_id, away_id, date):
+    from math import isfinite
+
+    m = tracking_json(f"visualization/shots/{match_id}.json")["match"]
+    if (m["status"], str(m["id"]), str(m["home_id"]), str(m["visitor_id"]), m["date"]) != (
+            "AFTER_MATCH", str(match_id), str(home_id), str(away_id), date):
+        raise ValueError("Tracking metadata does not match the fixture.")
+    shots = m["shots"]
+    story = m["xGStory"]["xGPeriod"]
+    totals = m["deserve2win"]
+    out = {"periods": story}
+    for label, tid, key in [("home", home_id, "homeExGoals"), ("guest", away_id, "visitorExGoals")]:
+        events = [s for s in shots if str(s["team_id"]) == str(tid)]
+        xg = float(totals[key])
+        if not events or not isfinite(xg) or xg < 0:
+            raise ValueError("Missing or invalid shot data.")
+        out[label] = {"SOG": sum(s["match_shot_resutl_id"] in (1, 4) for s in events),
+                      "xG": xg, "HD": sum(s.get("xG_type") == "HD" for s in events)}
+    return out
+
+
+def preview_team_games(games, name):
+    return [m for m in games if name in (m["home"]["name"], m["guest"]["name"])]
+
+
+def preview_sides(m, name):
+    return ("home", "guest") if m["home"]["name"] == name else ("guest", "home")
+
+
+def preview_score(m, name):
+    side, other = preview_sides(m, name)
+    final = m["results"]["score"]["final"]
+    return final[f"score_{side}"], final[f"score_{other}"]
+
+
+def preview_summary(games, name, tracked):
+    size = len(games)
+    score = [preview_score(m, name) for m in games]
+    wins = sum(f > a for f, a in score)
+    otl = sum(f < a and (m["results"].get("extra_time") or m["results"].get("shooting"))
+              for (f, a), m in zip(score, games))
+    stats = {"Games": str(size), "Record (W–L–OTL/SOL)": f"{wins}–{size - wins - otl}–{otl}" if size else "—",
+             "Goals for / game": fmt(sum(f for f, _ in score) / size, 2) if size else "—",
+             "Goals against / game": fmt(sum(a for _, a in score) / size, 2) if size else "—"}
+    paired = [(tracked[m["id"]], *preview_sides(m, name)) for m in games if m["id"] in tracked]
+    count = len(paired)
+    stats["Tracking coverage"] = f"{count}/{size} games"
+    values = {k: (sum(b[s][k] for b, s, _ in paired), sum(b[o][k] for b, _, o in paired))
+              for k in ("SOG", "xG", "HD")}
+    for label, key in [("Shots on goal", "SOG"), ("Expected goals", "xG")]:
+        f, a = values[key]
+        stats[f"{label} for / game"] = fmt(f / count, 2) if count else "—"
+        stats[f"{label} against / game"] = fmt(a / count, 2) if count else "—"
+        stats[f"{label} share"] = fmt(100 * f / (f + a), 1, "%") if f + a else "—"
+    stats["High-danger attempts for / game"] = fmt(values["HD"][0] / count, 2) if count else "—"
+    stats["High-danger attempts against / game"] = fmt(values["HD"][1] / count, 2) if count else "—"
+    return stats
+
+
+def show_match_preview(bundle, teams, focus, opponent, source_mode):
+    from concurrent.futures import ThreadPoolExecutor
+
+    st.markdown("### Season vs last five")
+    if source_mode == "Saved snapshot":
+        st.info("Match Preview uses the online match feed. Saved snapshots only contain the existing season tables.")
+        return
+    if bundle["season"] != 57 or bundle["stage"] not in (None, 1):
+        st.info("This first preview covers the 2026/27 regular-season league only. Select it in the sidebar.")
+        return
+    st.caption("2026/27 EIHL league only · last five completed league games for each team, not their last five meetings.")
+    try:
+        with st.spinner("Loading league results…"):
+            games = preview_schedule()
+    except Exception:
+        st.warning("The league results feed is temporarily unavailable. The rest of the Desk is unaffected.")
+        return
+    selected = (focus, opponent)
+    by_team = {name: preview_team_games(games, name) for name in selected}
+    if any(not by_team[name] for name in selected):
+        st.info("No completed league games found for one of these teams.")
+        return
+    gp = teams.set_index("Team")["GP"]
+    for name in selected:
+        if pd.notna(gp.get(name)) and int(gp[name]) != len(by_team[name]):
+            st.warning(f"{name}: match feed has {len(by_team[name])} completed games; the league table lists {int(gp[name])}. Feeds may update at different times.")
+    unique = {m["id"]: m for name in selected for m in by_team[name]}
+
+    def read(m):
+        try:
+            return m["id"], preview_tracking(m["id"], m["home"]["id"], m["guest"]["id"], m["start_date"][:10])
+        except Exception:
+            return m["id"], None
+
+    with st.spinner("Loading official shot and xG tracking…"):
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            tracked = {i: v for i, v in pool.map(read, unique.values()) if v is not None}
+
+    for column, name in zip(st.columns(2), selected):
+        with column:
+            st.markdown(f"#### {name}")
+            season = preview_summary(by_team[name], name, tracked)
+            recent = preview_summary(by_team[name][:5], name, tracked)
+            st.dataframe(pd.DataFrame({"Measure": list(season), "Season": list(season.values()),
+                                      "Last five": list(recent.values())}), hide_index=True,
+                         use_container_width=True, height=492)
+    if len(tracked) < len(unique):
+        st.info("Tracking is missing for some games. Shot and xG rates use the tracked games shown in the coverage row; results use all completed games in each window.")
+    st.caption("xG is the EIHL’s all-situations shot-quality model, not a prediction or a five-on-five split. Share = for ÷ (for + against). Goal averages use official final scores, including the deciding goal in shootouts.")
+
+    st.markdown("### Game-by-game xG")
+    selected_team = st.radio("Team to inspect", selected, horizontal=True, key="match_preview_inspect")
+    recent_games = by_team[selected_team][:5]
+    rows, labels = [], {}
+    for m in recent_games:
+        side, other = preview_sides(m, selected_team)
+        f, a = preview_score(m, selected_team)
+        suffix = " SO" if m["results"].get("shooting") else " OT" if m["results"].get("extra_time") else ""
+        other_code = m[other]["shortcut"]
+        labels[m["id"]] = f"{m['start_date'][:10]} · {'vs' if side == 'home' else 'at'} {other_code} · {f}–{a}{suffix}"
+        b = tracked.get(m["id"])
+        rows.append({"Date": m["start_date"][:10], "Opponent": m[other]["name"], "Venue": "Home" if side == "home" else "Away",
+                     "Result": f"{'W' if f > a else 'L'} {f}–{a}{suffix}",
+                     "xG for": b[side]["xG"] if b else None, "xG against": b[other]["xG"] if b else None,
+                     "HD for": b[side]["HD"] if b else None, "HD against": b[other]["HD"] if b else None})
+    show_table(pd.DataFrame(rows))
+    available = [m for m in recent_games if m["id"] in tracked]
+    if available:
+        chosen_id = st.selectbox("Game to break down by period", [m["id"] for m in available],
+                                 format_func=lambda i: labels[i], key=f"match_preview_period_{selected_team}")
+        m = next(m for m in available if m["id"] == chosen_id)
+        side, other = ("home", "visitor") if m["home"]["name"] == selected_team else ("visitor", "home")
+        data = [{"Period": {"1": "1st", "2": "2nd", "3": "3rd"}.get(k, k), "xG for": v[side], "xG against": v[other]}
+                for k, v in tracked[chosen_id]["periods"].items() if side in v and other in v]
+        if data:
+            st.bar_chart(pd.DataFrame(data).set_index("Period"), horizontal=True, stack=False, sort=False)
+        st.markdown(f"[Open official EIHL tracking for this game](https://eihl.hokejovyzapis.cz/visualization-new/?match={chosen_id})")
+
+
+
 def pin(text, key):
     if st.button("Pin to notes", key=key):
         if not any(n["text"] == text for n in notes):
@@ -171,7 +330,7 @@ if bundle["errors"]:
         for error in bundle["errors"]:
             st.write(error)
 
-view = st.radio("Desk view", ["Tonight’s game", "Player lookup", "Situation lookup", "Match notes"], horizontal=True, label_visibility="collapsed")
+view = st.radio("Desk view", ["Tonight’s game", "Match Preview", "Player lookup", "Situation lookup", "Match notes"], horizontal=True, label_visibility="collapsed")
 selected_teams = [focus, opponent]
 
 with st.expander("Download team sheets · landscape PDF"):
@@ -217,6 +376,9 @@ if view == "Tonight’s game":
                    ["Jersey", "Player", "Team", "GP", "G", "A", "PTS", "PTS/GP", "TOI/Game"])
     with st.expander("All teams · official totals"):
         show_table(teams)
+
+elif view == "Match Preview":
+    show_match_preview(bundle, teams, focus, opponent, source_mode)
 
 elif view == "Player lookup":
     pool = st.selectbox("Search within", ["Tonight’s teams", "Whole competition"])
