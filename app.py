@@ -66,12 +66,23 @@ def preview_tracking(match_id, home_id, away_id, date):
     from math import isfinite
 
     m = tracking_json(f"visualization/shots/{match_id}.json")["match"]
-    if (m["status"], str(m["id"]), str(m["home_id"]), str(m["visitor_id"]), m["date"]) != (
-            "AFTER_MATCH", str(match_id), str(home_id), str(away_id), date):
+    if (str(m["id"]), str(m["home_id"]), str(m["visitor_id"]), m["date"]) != (
+            str(match_id), str(home_id), str(away_id), date):
         raise ValueError("Tracking metadata does not match the fixture.")
     shots = m["shots"]
     story = m["xGStory"]["xGPeriod"]
     totals = m["deserve2win"]
+    if m["status"] != "AFTER_MATCH":
+        # Game 7137's Tracking feed retained a stale LIVE flag. The finished
+        # official box score verifies 0:1, attempts 40:59 and SOG 25:31.
+        # https://www.eliteleague.co.uk/game/7137-gla-bel/team-stats
+        if (str(match_id), date, m["status"]) != ("4456", "2026-10-23", "LIVE"):
+            raise ValueError("Tracking is not final.")
+        counts = [(sum(str(s["team_id"]) == str(tid) for s in shots),
+                   sum(str(s["team_id"]) == str(tid) and s["match_shot_resutl_id"] in (1, 4) for s in shots))
+                  for tid in (home_id, away_id)]
+        if totals.get("score") != "0:1" or counts != [(40, 25), (59, 31)] or not {"1", "2", "3"} <= set(story):
+            raise ValueError("Tracking does not match the completed box score.")
     out = {"periods": story}
     for label, tid, key in [("home", home_id, "homeExGoals"), ("guest", away_id, "visitorExGoals")]:
         events = [s for s in shots if str(s["team_id"]) == str(tid)]
@@ -97,15 +108,27 @@ def preview_score(m, name):
     return final[f"score_{side}"], final[f"score_{other}"]
 
 
+PREVIEW_RESULT_MEASURES = ("Record (W–L–OTL/SOL)", "Goals for / game", "Goals against / game")
+
+
 def preview_summary(games, name, tracked):
     size = len(games)
     score = [preview_score(m, name) for m in games]
     wins = sum(f > a for f, a in score)
     otl = sum(f < a and (m["results"].get("extra_time") or m["results"].get("shooting"))
               for (f, a), m in zip(score, games))
-    stats = {"Games": str(size), "Record (W–L–OTL/SOL)": f"{wins}–{size - wins - otl}–{otl}" if size else "—",
-             "Goals for / game": fmt(sum(f for f, _ in score) / size, 2) if size else "—",
-             "Goals against / game": fmt(sum(a for _, a in score) / size, 2) if size else "—"}
+    stats = {"Games": str(size), PREVIEW_RESULT_MEASURES[0]: f"{wins}–{size - wins - otl}–{otl}" if size else "—"}
+    rates = {PREVIEW_RESULT_MEASURES[0]: (2 * wins + otl) / (2 * size) if size else None}
+
+    def show_rate(label, value, decimals=2, suffix=""):
+        rates[label] = value
+        stats[label] = fmt(value, decimals, suffix)
+
+    def average(total, count):
+        return total / count if count else None
+
+    show_rate("Goals for / game", average(sum(f for f, _ in score), size))
+    show_rate("Goals against / game", average(sum(a for _, a in score), size))
     paired = [(tracked[m["id"]], *preview_sides(m, name)) for m in games if m["id"] in tracked]
     count = len(paired)
     stats["Tracking coverage"] = f"{count}/{size} games"
@@ -113,17 +136,52 @@ def preview_summary(games, name, tracked):
               for k in ("SOG", "xG", "HD")}
     for label, key in [("Shots on goal", "SOG"), ("Expected goals", "xG")]:
         f, a = values[key]
-        stats[f"{label} for / game"] = fmt(f / count, 2) if count else "—"
-        stats[f"{label} against / game"] = fmt(a / count, 2) if count else "—"
-        stats[f"{label} share"] = fmt(100 * f / (f + a), 1, "%") if f + a else "—"
-    stats["High-danger attempts for / game"] = fmt(values["HD"][0] / count, 2) if count else "—"
-    stats["High-danger attempts against / game"] = fmt(values["HD"][1] / count, 2) if count else "—"
-    return stats
+        show_rate(f"{label} for / game", average(f, count))
+        show_rate(f"{label} against / game", average(a, count))
+        show_rate(f"{label} share", average(100 * f, f + a), 1, "%")
+    show_rate("High-danger attempts for / game", average(values["HD"][0], count))
+    show_rate("High-danger attempts against / game", average(values["HD"][1], count))
+    return stats, rates, count
+
+
+def preview_ranks(windows, summaries, season_complete, last_five=False):
+    from math import isclose
+
+    out = {name: {} for name in summaries}
+    measures = next(iter(summaries.values()))[1] if summaries else ()
+    for measure in measures:
+        lower_better = "against / game" in measure
+        results_only = measure in PREVIEW_RESULT_MEASURES
+        eligible = {
+            name: rates[measure]
+            for name, (_, rates, tracked) in summaries.items()
+            if season_complete[name] and windows[name] and (not last_five or len(windows[name]) == 5)
+            and (results_only or tracked == len(windows[name])) and rates[measure] is not None
+        }
+        for name, value in eligible.items():
+            ahead = sum((other < value if lower_better else other > value)
+                        and not isclose(other, value, rel_tol=1e-12, abs_tol=1e-12)
+                        for other in eligible.values())
+            out[name][measure] = f"{ahead + 1}/{len(eligible)}" if len(eligible) > 1 else "—"
+    return out
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def preview_league_tracking(fixtures):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def read(fixture):
+        match_id = fixture[0]
+        try:
+            return match_id, preview_tracking(*fixture)
+        except Exception:
+            return match_id, None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return {i: v for i, v in pool.map(read, fixtures) if v is not None}
 
 
 def show_match_preview(bundle, teams, focus, opponent, source_mode):
-    from concurrent.futures import ThreadPoolExecutor
-
     st.markdown("### Season vs last five")
     if source_mode == "Saved snapshot":
         st.info("Match Preview uses the online match feed. Saved snapshots only contain the existing season tables.")
@@ -139,36 +197,42 @@ def show_match_preview(bundle, teams, focus, opponent, source_mode):
         st.warning("The league results feed is temporarily unavailable. The rest of the Desk is unaffected.")
         return
     selected = (focus, opponent)
-    by_team = {name: preview_team_games(games, name) for name in selected}
-    if any(not by_team[name] for name in selected):
+    gp = teams.set_index("Team")["GP"]
+    by_team = {name: preview_team_games(games, name) for name in gp.index}
+    if any(not by_team.get(name) for name in selected):
         st.info("No completed league games found for one of these teams.")
         return
-    gp = teams.set_index("Team")["GP"]
-    for name in selected:
-        if pd.notna(gp.get(name)) and int(gp[name]) != len(by_team[name]):
-            st.warning(f"{name}: match feed has {len(by_team[name])} completed games; the league table lists {int(gp[name])}. Feeds may update at different times.")
-    unique = {m["id"]: m for name in selected for m in by_team[name]}
+    season_complete = {name: pd.notna(gp[name]) and int(gp[name]) == len(team_games)
+                       for name, team_games in by_team.items()}
+    if not all(season_complete.values()):
+        st.warning("The match feed and standings disagree on games played for some teams. Those teams are excluded from ranks until the feeds agree.")
+    fixtures = tuple((m["id"], m["home"]["id"], m["guest"]["id"], m["start_date"][:10]) for m in games)
 
-    def read(m):
-        try:
-            return m["id"], preview_tracking(m["id"], m["home"]["id"], m["guest"]["id"], m["start_date"][:10])
-        except Exception:
-            return m["id"], None
+    with st.spinner("Loading league-wide shots and xG for rankings…"):
+        tracked = preview_league_tracking(fixtures)
 
-    with st.spinner("Loading official shot and xG tracking…"):
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            tracked = {i: v for i, v in pool.map(read, unique.values()) if v is not None}
+    last_five = {name: rows[:5] for name, rows in by_team.items()}
+    season_summary = {name: preview_summary(rows, name, tracked) for name, rows in by_team.items()}
+    last_five_summary = {name: preview_summary(rows, name, tracked) for name, rows in last_five.items()}
+    season_rank = preview_ranks(by_team, season_summary, season_complete)
+    last_five_rank = preview_ranks(last_five, last_five_summary, season_complete, last_five=True)
 
     for column, name in zip(st.columns(2), selected):
         with column:
             st.markdown(f"#### {name}")
-            season = preview_summary(by_team[name], name, tracked)
-            recent = preview_summary(by_team[name][:5], name, tracked)
-            st.dataframe(pd.DataFrame({"Measure": list(season), "Season": list(season.values()),
-                                      "Last five": list(recent.values())}), hide_index=True,
-                         use_container_width=True, height=492)
-    if len(tracked) < len(unique):
-        st.info("Tracking is missing for some games. Shot and xG rates use the tracked games shown in the coverage row; results use all completed games in each window.")
+            season, recent = season_summary[name][0], last_five_summary[name][0]
+            df = pd.DataFrame({
+                "Measure": list(season), "Season": list(season.values()),
+                "Season rank": [season_rank[name].get(label, "—") for label in season],
+                "Last Five": list(recent.values()),
+                "Last five rank": [last_five_rank[name].get(label, "—") for label in season],
+            })
+            st.dataframe(df, hide_index=True, use_container_width=True, height=492,
+                         column_config={"Season rank": st.column_config.TextColumn("Rank", width="small"),
+                                        "Last five rank": st.column_config.TextColumn("Rank", width="small")})
+    st.caption("Rank = place / eligible teams. Ties share rank. Record is ranked by points percentage; lower is better for against measures. Games and coverage are not ranked.")
+    if len(tracked) < len(games):
+        st.info("Shot and xG values use the tracked games shown in the coverage row. Tracking ranks only include teams with complete tracking for that window; a dash means no rank. Results use all completed games in the window.")
     st.caption("xG is the EIHL’s all-situations shot-quality model, not a prediction or a five-on-five split. Share = for ÷ (for + against). Goal averages use official final scores, including the deciding goal in shootouts.")
 
     st.markdown("### Game-by-game xG")
